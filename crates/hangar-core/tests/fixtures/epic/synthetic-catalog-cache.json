@@ -1,0 +1,5 @@
+{"schemaVersion":1,"locale":"tr","items":{
+"267fb10f28a141ec94a715f1cb24954d":{"cachedAt":0,"expiresAt":0,"item":{"id":"267fb10f28a141ec94a715f1cb24954d","namespace":"f588333a02fe4011980472c7be02db12","title":"Death's Door","categories":[{"path":"public"},{"path":"games"},{"path":"applications"}]}},
+"item1":{"cachedAt":0,"expiresAt":0,"item":{"id":"item1","namespace":"ns1","title":"Fig Game","categories":[{"path":"games"},{"path":"applications"}]}},
+"dlc1":{"cachedAt":0,"expiresAt":0,"item":{"id":"dlc1","namespace":"ns1","title":"Fig Soundtrack","categories":[{"path":"addons"},{"path":"applications"}]}}
+}}

@@ -1,0 +1,6 @@
+{"version":1,"writtenAt":"2026-12-17T18:11:07Z","entries":4}
+{"installationId":"A1","complete":true,"dir":"C:\\Games\\Fig","platform":"Windows","namespace":"ns1","itemId":"item1","artifactId":"Fig","version":"1","launchExecutable":"Fig.exe"}
+{"installationId":"A2","complete":false,"dir":"C:\\Games\\Half","platform":"Windows","namespace":"ns2","itemId":"item2","artifactId":"Half","version":"1","launchExecutable":"Half.exe"}
+{"installationId":"A3","complete":true,"dir":"C:\\Games\\Fig\\DLC","platform":"Windows","namespace":"ns1","itemId":"dlc1","artifactId":"FigDlc","version":"1","launchExecutable":""}
+{"installationId":"A4","complete":true,"dir":"C:\\Games\\NoCatalog","platform":"Windows","namespace":"ns4","itemId":"item4","artifactId":"Nc","version":"1","launchExecutable":"Nc.exe"}
+not json

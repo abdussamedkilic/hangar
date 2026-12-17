@@ -2,19 +2,102 @@ use super::{LibraryProvider, ProviderError};
 use crate::model::{Platform, PlatformEntry};
 use std::path::PathBuf;
 
+/// Where installed games are recorded: the old launcher's `.item` manifests, or the
+/// new launcher's (v2, 0.137+) `installations.jsonl` in its app data dir.
+enum Source {
+    Manifests(PathBuf),
+    AppData(PathBuf),
+}
+
 pub struct EpicProvider {
-    manifests_dir: PathBuf,
+    source: Source,
 }
 
 impl EpicProvider {
     pub fn with_dir(manifests_dir: PathBuf) -> Self {
-        Self { manifests_dir }
+        Self { source: Source::Manifests(manifests_dir) }
+    }
+
+    pub fn with_app_data(dir: PathBuf) -> Self {
+        Self { source: Source::AppData(dir) }
     }
 
     pub fn detect() -> Option<Self> {
+        if let Some(d) = v2_app_data_dir().filter(|d| d.join("installations.jsonl").is_file()) {
+            return Some(Self::with_app_data(d));
+        }
         let p = PathBuf::from(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
         p.exists().then(|| Self::with_dir(p))
     }
+}
+
+/// The v2 launcher writes its data dir to `HKCU\Software\Epic Games\EpicGamesLauncher\AppDataPath`.
+#[cfg(windows)]
+fn v2_app_data_dir() -> Option<PathBuf> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Epic Games\EpicGamesLauncher").ok();
+    key.and_then(|k| k.get_value::<String, _>("AppDataPath").ok())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("com.epicgames.eglv2")))
+}
+
+#[cfg(not(windows))]
+fn v2_app_data_dir() -> Option<PathBuf> {
+    None
+}
+
+fn launch_uri(namespace: &str, item_id: &str, app: &str) -> String {
+    format!("com.epicgames.launcher://apps/{namespace}%3A{item_id}%3A{app}?action=launch&silent=true")
+}
+
+/// Parses the v2 launcher's `installations.jsonl` (first line is a header). Titles and the
+/// add-on check come from its `catalog-cache.json`; without a catalog entry the install
+/// folder name stands in for the title.
+pub fn parse_installations(jsonl: &str, catalog_json: Option<&str>) -> Vec<PlatformEntry> {
+    let catalog: Option<serde_json::Value> = catalog_json.and_then(|c| serde_json::from_str(c).ok());
+    let item = |id: &str| catalog.as_ref().and_then(|c| c.get("items")?.get(id)?.get("item"));
+    let mut out = Vec::new();
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty());
+        if v.get("complete").and_then(|x| x.as_bool()) != Some(true) {
+            continue;
+        }
+        let (Some(app), Some(ns), Some(item_id), Some(dir)) = (s("artifactId"), s("namespace"), s("itemId"), s("dir"))
+        else {
+            continue;
+        };
+        let cat = item(item_id);
+        let is_addon = cat
+            .and_then(|i| i.get("categories")?.as_array())
+            .is_some_and(|c| c.iter().any(|x| x.get("path").and_then(|p| p.as_str()) == Some("addons")));
+        if is_addon {
+            continue;
+        }
+        let title = cat
+            .and_then(|i| i.get("title")?.as_str())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .or_else(|| dir.rsplit(['\\', '/']).find(|p| !p.is_empty()).map(str::to_string));
+        let Some(title) = title else { continue };
+        out.push(PlatformEntry {
+            platform: Platform::Epic,
+            platform_id: app.to_string(),
+            title,
+            installed: true,
+            install_path: Some(dir.to_string()),
+            size_bytes: None,
+            last_played: None,
+            playtime_min: None,
+            launch_uri: launch_uri(ns, item_id, app),
+            install_uri: Some("com.epicgames.launcher://store".to_string()),
+            launch_args: vec![],
+            cover_url: None,
+            edition: None,
+            copy: None,
+        });
+    }
+    out
 }
 
 pub fn parse_item(json: &str) -> Option<PlatformEntry> {
@@ -41,12 +124,7 @@ pub fn parse_item(json: &str) -> Option<PlatformEntry> {
         size_bytes: v.get("InstallSize").and_then(|x| x.as_u64()),
         last_played: None,
         playtime_min: None,
-        launch_uri: format!(
-            "com.epicgames.launcher://apps/{}%3A{}%3A{}?action=launch&silent=true",
-            s("CatalogNamespace")?,
-            s("CatalogItemId")?,
-            app
-        ),
+        launch_uri: launch_uri(s("CatalogNamespace")?, s("CatalogItemId")?, app),
         install_uri: Some("com.epicgames.launcher://store".to_string()),
         launch_args: vec![],
         cover_url: None,
@@ -61,11 +139,22 @@ impl LibraryProvider for EpicProvider {
     }
 
     fn is_available(&self) -> bool {
-        self.manifests_dir.exists()
+        match &self.source {
+            Source::Manifests(d) => d.exists(),
+            Source::AppData(d) => d.join("installations.jsonl").is_file(),
+        }
     }
 
     fn scan(&self) -> Result<Vec<PlatformEntry>, ProviderError> {
-        let Ok(dir) = std::fs::read_dir(&self.manifests_dir) else { return Ok(vec![]) };
+        let manifests_dir = match &self.source {
+            Source::Manifests(d) => d,
+            Source::AppData(d) => {
+                let Ok(src) = std::fs::read_to_string(d.join("installations.jsonl")) else { return Ok(vec![]) };
+                let catalog = std::fs::read_to_string(d.join("cache").join("prod").join("catalog-cache.json")).ok();
+                return Ok(parse_installations(&src, catalog.as_deref()));
+            }
+        };
+        let Ok(dir) = std::fs::read_dir(manifests_dir) else { return Ok(vec![]) };
         let mut out = Vec::new();
         for f in dir.flatten() {
             if f.path().extension().and_then(|e| e.to_str()) != Some("item") {
@@ -130,6 +219,47 @@ mod tests {
         std::fs::write(d.join("C.item"), "garbage").unwrap();
         std::fs::write(d.join("ignored.txt"), fx("real-deathsdoor.item")).unwrap();
         let got = EpicProvider::with_dir(d.clone()).scan().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].title, "Death's Door");
+    }
+
+    #[test]
+    fn v2_installation_matches_v1_entry() {
+        let got = parse_installations(&fx("real-installations.jsonl"), Some(&fx("synthetic-catalog-cache.json")));
+        assert_eq!(got.len(), 1);
+        let mut v1 = parse_item(&fx("real-deathsdoor.item")).unwrap();
+        v1.size_bytes = None; // installations.jsonl carries no size
+        assert_eq!(got[0], v1);
+    }
+
+    #[test]
+    fn v2_skips_incomplete_addons_and_garbage() {
+        let got = parse_installations(&fx("synthetic-installations.jsonl"), Some(&fx("synthetic-catalog-cache.json")));
+        let ids: Vec<_> = got.iter().map(|e| (e.platform_id.as_str(), e.title.as_str())).collect();
+        assert_eq!(ids, vec![("Fig", "Fig Game"), ("Nc", "NoCatalog")]);
+        assert_eq!(
+            got[0].launch_uri,
+            "com.epicgames.launcher://apps/ns1%3Aitem1%3AFig?action=launch&silent=true"
+        );
+    }
+
+    #[test]
+    fn v2_without_catalog_uses_folder_name() {
+        let got = parse_installations(&fx("real-installations.jsonl"), None);
+        assert_eq!(got[0].title, "DeathsDoor");
+    }
+
+    #[test]
+    fn v2_scan_reads_app_data_dir() {
+        let d = std::env::temp_dir().join(format!("hangar-epic-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("cache/prod")).unwrap();
+        std::fs::write(d.join("installations.jsonl"), fx("real-installations.jsonl")).unwrap();
+        std::fs::write(d.join("cache/prod/catalog-cache.json"), fx("synthetic-catalog-cache.json")).unwrap();
+        let p = EpicProvider::with_app_data(d.clone());
+        assert!(p.is_available());
+        let got = p.scan().unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].title, "Death's Door");
