@@ -50,15 +50,24 @@ fn launch_uri(namespace: &str, item_id: &str, app: &str) -> String {
     format!("com.epicgames.launcher://apps/{namespace}%3A{item_id}%3A{app}?action=launch&silent=true")
 }
 
-/// Parses the v2 launcher's `installations.jsonl` (first line is a header). Titles and the
-/// add-on check come from its `catalog-cache.json`; without a catalog entry the install
+/// Parses the v2 launcher's `installations.jsonl` (first line is a header). It is an append-only
+/// log: the last record per `installationId` wins, and an uninstall appends a `deleted` record
+/// (which has no `complete`). Titles and the add-on check come from its `catalog-cache.json`; without a catalog entry the install
 /// folder name stands in for the title.
 pub fn parse_installations(jsonl: &str, catalog_json: Option<&str>) -> Vec<PlatformEntry> {
     let catalog: Option<serde_json::Value> = catalog_json.and_then(|c| serde_json::from_str(c).ok());
     let item = |id: &str| catalog.as_ref().and_then(|c| c.get("items")?.get(id)?.get("item"));
-    let mut out = Vec::new();
+    let mut records: Vec<serde_json::Value> = Vec::new();
     for line in jsonl.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v.get("installationId").is_none() {
+            continue;
+        }
+        records.retain(|r| r["installationId"] != v["installationId"]);
+        records.push(v);
+    }
+    let mut out = Vec::new();
+    for v in records {
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty());
         if v.get("complete").and_then(|x| x.as_bool()) != Some(true) {
             continue;
@@ -242,6 +251,20 @@ mod tests {
             got[0].launch_uri,
             "com.epicgames.launcher://apps/ns1%3Aitem1%3AFig?action=launch&silent=true"
         );
+    }
+
+    #[test]
+    fn v2_last_record_per_installation_wins() {
+        let removed = fx("real-installations-uninstalled.jsonl");
+        assert_eq!(parse_installations(&removed, None), vec![]);
+        // Reinstalled, then updated: one entry, from the newest record.
+        let line = |dir: &str| format!(
+            r#"{{"installationId":"6E14640A09BF156C6BC3CD9E7382EFCC","complete":true,"dir":"{dir}","namespace":"n","itemId":"i","artifactId":"a"}}"#
+        );
+        let again = format!("{}\n{}\n{}\n", removed.trim_end(), line("D:/Old"), line("D:/New"));
+        let got = parse_installations(&again, None);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].install_path.as_deref(), Some("D:/New"));
     }
 
     #[test]
