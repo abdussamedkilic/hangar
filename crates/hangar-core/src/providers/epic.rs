@@ -50,6 +50,80 @@ fn launch_uri(namespace: &str, item_id: &str, app: &str) -> String {
     format!("com.epicgames.launcher://apps/{namespace}%3A{item_id}%3A{app}?action=launch&silent=true")
 }
 
+fn is_addon(item: &serde_json::Value) -> bool {
+    item.get("categories")
+        .and_then(|c| c.as_array())
+        .is_some_and(|c| c.iter().any(|x| x.get("path").and_then(|p| p.as_str()) == Some("addons")))
+}
+
+/// Reads an install folder from HKLM; `None` if the folder is gone (a stale key).
+#[cfg(windows)]
+fn registry_dir(path: &str, value: &str) -> Option<String> {
+    use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+    let dir: String = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(path).ok()?.get_value(value).ok()?;
+    std::path::Path::new(&dir).is_dir().then_some(dir)
+}
+
+#[cfg(not(windows))]
+fn registry_dir(_path: &str, _value: &str) -> Option<String> {
+    None
+}
+
+/// Everything installed according to the v2 launcher: its own installs plus third-party managed ones.
+fn installed_v2(
+    jsonl: &str,
+    catalog_json: Option<&str>,
+    lookup: impl Fn(&str, &str) -> Option<String>,
+) -> Vec<PlatformEntry> {
+    let mut out = parse_installations(jsonl, catalog_json);
+    for e in catalog_json.map(|c| parse_third_party(c, lookup)).unwrap_or_default() {
+        if !out.iter().any(|x| x.platform_id == e.platform_id) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Games bought on Epic but installed by another launcher (the EA app) never get a record in
+/// `installations.jsonl`. Their catalog entry names the registry value holding the install folder;
+/// `lookup(key path, value name)` reads it.
+fn parse_third_party(catalog_json: &str, lookup: impl Fn(&str, &str) -> Option<String>) -> Vec<PlatformEntry> {
+    let Ok(catalog) = serde_json::from_str::<serde_json::Value>(catalog_json) else { return vec![] };
+    let Some(items) = catalog.get("items").and_then(|i| i.as_object()) else { return vec![] };
+    items
+        .iter()
+        .filter_map(|(item_id, v)| {
+            let item = v.get("item")?;
+            let text = |v: &serde_json::Value| v.as_str().filter(|x| !x.is_empty()).map(str::to_string);
+            let attr = |k: &str| text(item.get("customAttributes")?.get(k)?.get("value")?);
+            attr("ThirdPartyManagedApp")?;
+            if is_addon(item) {
+                return None;
+            }
+            let app = item.get("releaseInfo")?.as_array()?.iter().find_map(|r| text(r.get("appId")?))?;
+            // Some catalog entries double the separators.
+            let key = attr("RegistryPath")?.replace(r"\\", r"\");
+            let dir = lookup(&key, &attr("RegistryKey")?)?;
+            Some(PlatformEntry {
+                platform: Platform::Epic,
+                launch_uri: launch_uri(item.get("namespace")?.as_str()?, item_id, &app),
+                platform_id: app,
+                title: text(item.get("title")?)?,
+                installed: true,
+                install_path: Some(dir),
+                size_bytes: None,
+                last_played: None,
+                playtime_min: None,
+                install_uri: Some("com.epicgames.launcher://store".to_string()),
+                launch_args: vec![],
+                cover_url: None,
+                edition: None,
+                copy: None,
+            })
+        })
+        .collect()
+}
+
 /// Parses the v2 launcher's `installations.jsonl` (first line is a header). It is an append-only
 /// log: the last record per `installationId` wins, and an uninstall appends a `deleted` record
 /// (which has no `complete`). Titles and the add-on check come from its `catalog-cache.json`; without a catalog entry the install
@@ -77,10 +151,7 @@ pub fn parse_installations(jsonl: &str, catalog_json: Option<&str>) -> Vec<Platf
             continue;
         };
         let cat = item(item_id);
-        let is_addon = cat
-            .and_then(|i| i.get("categories")?.as_array())
-            .is_some_and(|c| c.iter().any(|x| x.get("path").and_then(|p| p.as_str()) == Some("addons")));
-        if is_addon {
+        if cat.is_some_and(is_addon) {
             continue;
         }
         let title = cat
@@ -160,7 +231,7 @@ impl LibraryProvider for EpicProvider {
             Source::AppData(d) => {
                 let Ok(src) = std::fs::read_to_string(d.join("installations.jsonl")) else { return Ok(vec![]) };
                 let catalog = std::fs::read_to_string(d.join("cache").join("prod").join("catalog-cache.json")).ok();
-                return Ok(parse_installations(&src, catalog.as_deref()));
+                return Ok(installed_v2(&src, catalog.as_deref(), registry_dir));
             }
         };
         let Ok(dir) = std::fs::read_dir(manifests_dir) else { return Ok(vec![]) };
@@ -286,5 +357,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].title, "Death's Door");
+    }
+
+    fn fake_registry(path: &str, value: &str) -> Option<String> {
+        (path == r"SOFTWARE\WOW6432Node\Studio\EA Game" && value == "Install Dir")
+            .then(|| r"C:\Program Files\EA Games\EA Game\".to_string())
+    }
+
+    #[test]
+    fn ea_managed_game_is_found_through_the_registry() {
+        let got = parse_third_party(&fx("synthetic-catalog-ea-managed.json"), fake_registry);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let e = &got[0];
+        assert_eq!((e.platform, e.platform_id.as_str(), e.title.as_str()), (Platform::Epic, "aves", "EA Game"));
+        assert!(e.installed);
+        assert_eq!(e.install_path.as_deref(), Some(r"C:\Program Files\EA Games\EA Game\"));
+        assert_eq!(e.launch_uri, "com.epicgames.launcher://apps/ns1%3Aea1%3Aaves?action=launch&silent=true");
+    }
+
+    #[test]
+    fn ea_managed_game_already_recorded_is_not_repeated() {
+        let line = r#"{"installationId":"X","complete":true,"dir":"D:/Own","namespace":"ns1","itemId":"ea1","artifactId":"aves"}"#;
+        let got = installed_v2(line, Some(&fx("synthetic-catalog-ea-managed.json")), fake_registry);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].install_path.as_deref(), Some("D:/Own"));
+    }
+
+    #[test]
+    fn ea_managed_without_catalog_is_empty() {
+        assert_eq!(installed_v2("", None, fake_registry), vec![]);
+        assert_eq!(parse_third_party("not json", fake_registry), vec![]);
+    }
+
+    /// Prints what the real launcher data on this PC yields:
+    /// `cargo test -p hangar-core live_epic_scan -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_epic_scan() {
+        for e in EpicProvider::detect().expect("no Epic launcher data").scan().unwrap() {
+            println!("{} | {} | {:?} | {}", e.platform_id, e.title, e.install_path, e.launch_uri);
+        }
     }
 }
